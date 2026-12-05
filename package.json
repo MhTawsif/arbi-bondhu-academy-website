@@ -1,0 +1,1 @@
+{"dependencies":{"bcryptjs":"^2.4.3","express":"^4.19.2","pg":"^8.12.0"},"description":"Arabi Bondhu Academy public website: guardian accounts, admission and payment, Madhu Points, classroom and admin panel.","engines":{"node":">=18"},"main":"server.js","name":"arabi-bondhu-academy-website","private":true,"scripts":{"start":"node server.js"},"type":"commonjs","version":"1.0.0"}

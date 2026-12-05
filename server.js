@@ -1,0 +1,1138 @@
+'use strict';
+
+const express = require('express');
+const path = require('path');
+const bcrypt = require('bcryptjs');
+
+const db = require('./lib/db');
+const { pool } = db;
+const util = require('./lib/util');
+const { dhakaToday, isClassDay, currentMonthKey, monthKeyOf, youtubeId, MONTH_BN, toBn } = util;
+const { courseById } = require('./lib/courses');
+const views = require('./lib/views');
+const viewsUser = require('./lib/views-user');
+const viewsAdmin = require('./lib/views-admin');
+
+const app = express();
+app.use(express.urlencoded({ extended: true }));
+app.use(express.json());
+app.use(express.static(path.join(__dirname, 'public')));
+
+const ADMIN_EMAIL = (process.env.ADMIN_EMAIL || '').toLowerCase();
+const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || '';
+
+// ---------- session helpers ----------
+function parseCookies(req) {
+  const out = {};
+  const raw = req.headers.cookie || '';
+  for (const part of raw.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx > -1) out[part.slice(0, idx).trim()] = decodeURIComponent(part.slice(idx + 1).trim());
+  }
+  return out;
+}
+
+async function attachSession(req, res, next) {
+  try {
+    const cookies = parseCookies(req);
+    const token = cookies.aba_session;
+    req.sessionToken = token || null;
+    req.session = token ? await db.getSession(token) : null;
+    req.guardian = null;
+    if (req.session && req.session.guardian_id) {
+      const r = await pool.query('SELECT * FROM guardians WHERE id = $1', [req.session.guardian_id]);
+      req.guardian = r.rows[0] || null;
+    }
+    next();
+  } catch (err) {
+    next(err);
+  }
+}
+app.use(attachSession);
+
+function setSessionCookie(res, token) {
+  res.setHeader(
+    'Set-Cookie',
+    `aba_session=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${30 * 24 * 3600}`
+  );
+}
+
+function requireLogin(req, res, next) {
+  if (req.session && req.session.is_admin) return next();
+  if (!req.guardian) return res.redirect('/login');
+  next();
+}
+
+function requireAdmin(req, res, next) {
+  if (!req.session || !req.session.is_admin) return res.redirect('/login');
+  next();
+}
+
+async function supportWhatsapp() {
+  return db.getSetting('support_whatsapp');
+}
+
+function flash(req) {
+  const m = req.query.msg;
+  if (!m) return null;
+  return { type: req.query.t === 'ok' ? 'ok' : 'err', text: m };
+}
+
+function redirectMsg(res, base, text, ok) {
+  const sep = base.includes('?') ? '&' : '?';
+  res.redirect(`${base}${sep}msg=${encodeURIComponent(text)}&t=${ok ? 'ok' : 'err'}`);
+}
+
+// ---------- login rate limiting ----------
+const loginAttempts = new Map();
+function loginRateLimited(key) {
+  const now = Date.now();
+  const rec = loginAttempts.get(key);
+  if (!rec) return false;
+  if (now > rec.resetAt) {
+    loginAttempts.delete(key);
+    return false;
+  }
+  return rec.count >= 10;
+}
+function recordLoginFailure(key) {
+  const now = Date.now();
+  const rec = loginAttempts.get(key) || { count: 0, resetAt: now + 15 * 60 * 1000 };
+  rec.count += 1;
+  loginAttempts.set(key, rec);
+}
+
+// ---------- public pages ----------
+app.get('/', async (req, res, next) => {
+  try {
+    const t = dhakaToday();
+    const today = { ...t, isClass: isClassDay(t.weekday) };
+    const ann = await pool.query(
+      `SELECT * FROM announcements
+       WHERE is_active = true
+         AND start_date <= $1::date
+         AND ((end_date IS NULL AND start_date = $1::date) OR (end_date IS NOT NULL AND end_date >= $1::date))
+       ORDER BY start_date DESC, id DESC`,
+      [t.ymd]
+    );
+    res.send(
+      views.homePage({
+        today,
+        announcements: ann.rows,
+        user: req.guardian,
+        isAdmin: !!(req.session && req.session.is_admin),
+        supportWhatsapp: await supportWhatsapp(),
+      })
+    );
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.get('/course/:id', async (req, res, next) => {
+  try {
+    const course = courseById(req.params.id);
+    if (!course) return res.status(404).send('পেজটি পাওয়া যায়নি।');
+    res.send(
+      views.coursePage({
+        course,
+        user: req.guardian,
+        isAdmin: !!(req.session && req.session.is_admin),
+        supportWhatsapp: await supportWhatsapp(),
+      })
+    );
+  } catch (err) {
+    next(err);
+  }
+});
+
+// ---------- auth ----------
+app.get('/register', (req, res) => {
+  if (req.guardian) return res.redirect('/dashboard');
+  res.send(views.registerPage({ msg: flash(req), user: null, isAdmin: false }));
+});
+
+app.post('/register', async (req, res, next) => {
+  try {
+    const name = (req.body.name || '').trim();
+    const email = (req.body.email || '').trim().toLowerCase();
+    const mobile = (req.body.mobile || '').trim() || null;
+    const password = req.body.password || '';
+    if (!name || !email || password.length < 6) {
+      return res.send(
+        views.registerPage({
+          msg: { type: 'err', text: 'সব তথ্য ঠিকভাবে দিন। পাসওয়ার্ড কমপক্ষে ৬ অক্ষরের হতে হবে।' },
+          user: null,
+          isAdmin: false,
+        })
+      );
+    }
+    const existing = await pool.query('SELECT id FROM guardians WHERE email = $1', [email]);
+    if (existing.rows.length) {
+      return res.send(
+        views.registerPage({
+          msg: { type: 'err', text: 'এই ইমেইল দিয়ে আগেই অ্যাকাউন্ট খোলা হয়েছে। লগইন করুন।' },
+          user: null,
+          isAdmin: false,
+        })
+      );
+    }
+    const accountCode = await db.nextPublicId('guardian');
+    const hash = await bcrypt.hash(password, 10);
+    const ins = await pool.query(
+      'INSERT INTO guardians (account_code, name, email, mobile, password_hash) VALUES ($1, $2, $3, $4, $5) RETURNING *',
+      [accountCode, name, email, mobile, hash]
+    );
+    const token = await db.createSession(ins.rows[0].id, false);
+    setSessionCookie(res, token);
+    res.redirect('/dashboard');
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.get('/login', (req, res) => {
+  if (req.guardian) return res.redirect('/dashboard');
+  if (req.session && req.session.is_admin) return res.redirect('/admin');
+  res.send(views.loginPage({ msg: flash(req), user: null, isAdmin: false }));
+});
+
+app.post('/login', async (req, res, next) => {
+  try {
+    const email = (req.body.email || '').trim().toLowerCase();
+    const password = req.body.password || '';
+    const key = `${req.ip}:${email}`;
+    if (loginRateLimited(key)) {
+      return res.send(
+        views.loginPage({
+          msg: { type: 'err', text: 'অনেকবার ভুল চেষ্টা হয়েছে। কিছুক্ষণ পরে আবার চেষ্টা করুন।' },
+          user: null,
+          isAdmin: false,
+        })
+      );
+    }
+    // Admin login is seeded from environment variables.
+    if (ADMIN_EMAIL && email === ADMIN_EMAIL && ADMIN_PASSWORD && password === ADMIN_PASSWORD) {
+      const token = await db.createSession(null, true);
+      setSessionCookie(res, token);
+      return res.redirect('/admin');
+    }
+    const r = await pool.query('SELECT * FROM guardians WHERE email = $1', [email]);
+    const g = r.rows[0];
+    if (!g || !(await bcrypt.compare(password, g.password_hash))) {
+      recordLoginFailure(key);
+      return res.send(
+        views.loginPage({
+          msg: { type: 'err', text: 'ইমেইল বা পাসওয়ার্ড ঠিক হয়নি। আবার চেষ্টা করুন।' },
+          user: null,
+          isAdmin: false,
+        })
+      );
+    }
+    const token = await db.createSession(g.id, false);
+    setSessionCookie(res, token);
+    res.redirect('/dashboard');
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.get('/logout', async (req, res) => {
+  await db.destroySession(req.sessionToken);
+  res.setHeader('Set-Cookie', 'aba_session=; Path=/; HttpOnly; Max-Age=0');
+  res.redirect('/');
+});
+
+// ---------- guardian helpers ----------
+async function ownStudent(req, studentId) {
+  if (req.session && req.session.is_admin) {
+    const r = await pool.query('SELECT * FROM students WHERE id = $1', [studentId]);
+    return r.rows[0] || null;
+  }
+  if (!req.guardian) return null;
+  const r = await pool.query('SELECT * FROM students WHERE id = $1 AND guardian_id = $2', [
+    studentId,
+    req.guardian.id,
+  ]);
+  return r.rows[0] || null;
+}
+
+async function childDashboardData(student) {
+  const sid = student.id;
+  const month = currentMonthKey();
+  const total = await pool.query(
+    'SELECT COALESCE(SUM(points),0) AS s FROM points_ledger WHERE student_id = $1',
+    [sid]
+  );
+  const monthSum = await pool.query(
+    "SELECT COALESCE(SUM(points),0) AS s FROM points_ledger WHERE student_id = $1 AND to_char(entry_date, 'YYYY-MM') = $2",
+    [sid, month]
+  );
+  const recent = await pool.query(
+    'SELECT * FROM points_ledger WHERE student_id = $1 ORDER BY entry_date DESC, id DESC LIMIT 5',
+    [sid]
+  );
+  const notifs = await pool.query(
+    'SELECT * FROM notifications WHERE student_id = $1 ORDER BY id DESC LIMIT 10',
+    [sid]
+  );
+  const notes = await pool.query(
+    'SELECT * FROM notes WHERE student_id = $1 ORDER BY id DESC LIMIT 10',
+    [sid]
+  );
+  const enrRes = await pool.query('SELECT * FROM enrollments WHERE student_id = $1', [sid]);
+  const enrollments = [];
+  for (const e of enrRes.rows) {
+    let progressPct = 0;
+    let continueLessonId = null;
+    if (e.status === 'active') {
+      const tot = await pool.query(
+        `SELECT COUNT(*) AS c FROM lessons l JOIN modules m ON m.id = l.module_id WHERE m.course = $1`,
+        [e.course]
+      );
+      const done = await pool.query(
+        `SELECT COUNT(*) AS c FROM progress p JOIN lessons l ON l.id = p.lesson_id
+         JOIN modules m ON m.id = l.module_id
+         WHERE p.student_id = $1 AND m.course = $2 AND p.completed = true`,
+        [sid, e.course]
+      );
+      const totalLessons = Number(tot.rows[0].c);
+      progressPct = totalLessons ? Math.round((Number(done.rows[0].c) / totalLessons) * 100) : 0;
+      const cont = await pool.query(
+        `SELECT l.id FROM lessons l JOIN modules m ON m.id = l.module_id
+         LEFT JOIN progress p ON p.lesson_id = l.id AND p.student_id = $1
+         WHERE m.course = $2 AND COALESCE(p.completed, false) = false
+         ORDER BY m.sort, m.id, l.sort, l.id LIMIT 1`,
+        [sid, e.course]
+      );
+      continueLessonId = cont.rows[0] ? cont.rows[0].id : null;
+    }
+    enrollments.push({ ...e, progressPct, continueLessonId });
+  }
+  return {
+    student,
+    pointsTotal: Number(total.rows[0].s),
+    pointsMonth: Number(monthSum.rows[0].s),
+    recentPoints: recent.rows,
+    notifications: notifs.rows,
+    notes: notes.rows,
+    enrollments,
+  };
+}
+
+// ---------- dashboard ----------
+app.get('/dashboard', requireLogin, async (req, res, next) => {
+  try {
+    if (req.session.is_admin && !req.guardian) return res.redirect('/admin');
+    const kids = await pool.query('SELECT * FROM students WHERE guardian_id = $1 ORDER BY id', [
+      req.guardian.id,
+    ]);
+    const children = [];
+    for (const s of kids.rows) children.push(await childDashboardData(s));
+    const groupLinks = {
+      1: await db.getSetting('group_link_1'),
+      2: await db.getSetting('group_link_2'),
+      3: await db.getSetting('group_link_3'),
+    };
+    res.send(
+      viewsUser.dashboardPage({
+        guardian: req.guardian,
+        children,
+        msg: flash(req),
+        groupLinks,
+        user: req.guardian,
+        isAdmin: false,
+        supportWhatsapp: await supportWhatsapp(),
+      })
+    );
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post('/profile', requireLogin, async (req, res, next) => {
+  try {
+    const name = (req.body.name || '').trim();
+    const mobile = (req.body.mobile || '').trim() || null;
+    await pool.query('UPDATE guardians SET name = $1, mobile = $2 WHERE id = $3', [
+      name || req.guardian.name,
+      mobile,
+      req.guardian.id,
+    ]);
+    redirectMsg(res, '/dashboard', 'প্রোফাইল সংরক্ষণ করা হয়েছে।', true);
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post('/children', requireLogin, async (req, res, next) => {
+  try {
+    const name = (req.body.name || '').trim();
+    const age = req.body.age ? Number(req.body.age) : null;
+    const schoolClass = (req.body.school_class || '').trim();
+    if (!name) return redirectMsg(res, '/dashboard', 'সন্তানের নাম দিন।', false);
+    const code = await db.nextPublicId('student');
+    await pool.query(
+      'INSERT INTO students (student_code, guardian_id, name, age, school_class) VALUES ($1, $2, $3, $4, $5)',
+      [code, req.guardian.id, name, age, schoolClass]
+    );
+    redirectMsg(res, '/dashboard', 'সন্তান যোগ করা হয়েছে।', true);
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post('/dashboard/notifications/read', requireLogin, async (req, res, next) => {
+  try {
+    const student = await ownStudent(req, Number(req.body.student_id));
+    if (!student) return res.status(403).send('অনুমতি নেই।');
+    await pool.query('UPDATE notifications SET is_read = true WHERE student_id = $1', [student.id]);
+    res.redirect('/dashboard');
+  } catch (err) {
+    next(err);
+  }
+});
+
+// ---------- admission and payment ----------
+app.get('/admission/:studentId/:courseId', requireLogin, async (req, res, next) => {
+  try {
+    const student = await ownStudent(req, Number(req.params.studentId));
+    const course = courseById(req.params.courseId);
+    if (!student || !course) return res.status(404).send('পেজটি পাওয়া যায়নি।');
+    res.send(
+      viewsUser.admissionPage({
+        student,
+        course,
+        guardian: req.guardian,
+        msg: flash(req),
+        user: req.guardian,
+        isAdmin: false,
+        supportWhatsapp: await supportWhatsapp(),
+      })
+    );
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post('/admission/:studentId/:courseId', requireLogin, async (req, res, next) => {
+  try {
+    const student = await ownStudent(req, Number(req.params.studentId));
+    const course = courseById(req.params.courseId);
+    if (!student || !course) return res.status(404).send('পেজটি পাওয়া যায়নি।');
+    await pool.query(
+      `INSERT INTO admission_forms (student_id, course, guardian_name, whatsapp, district_area, full_address, school_class, prior_qaida, reading_level, comment)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+      [
+        student.id,
+        course.id,
+        (req.body.guardian_name || '').trim(),
+        (req.body.whatsapp || '').trim(),
+        (req.body.district_area || '').trim(),
+        (req.body.full_address || '').trim(),
+        (req.body.school_class || '').trim(),
+        (req.body.prior_qaida || '').trim(),
+        (req.body.reading_level || '').trim(),
+        (req.body.comment || '').trim(),
+      ]
+    );
+    await pool.query(
+      `INSERT INTO enrollments (student_id, course, status) VALUES ($1, $2, 'pending')
+       ON CONFLICT (student_id, course) DO UPDATE SET status = CASE WHEN enrollments.status = 'active' THEN 'active' ELSE 'pending' END`,
+      [student.id, course.id]
+    );
+    redirectMsg(
+      res,
+      `/payment/${student.id}/${course.id}`,
+      'ভর্তির আবেদন জমা হয়েছে। এবার ফি জমা দিন।',
+      true
+    );
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.get('/payment/:studentId/:courseId', requireLogin, async (req, res, next) => {
+  try {
+    const student = await ownStudent(req, Number(req.params.studentId));
+    const course = courseById(req.params.courseId);
+    if (!student || !course) return res.status(404).send('পেজটি পাওয়া যায়নি।');
+    res.send(
+      viewsUser.paymentPage({
+        student,
+        course,
+        msg: flash(req),
+        user: req.guardian,
+        isAdmin: false,
+        supportWhatsapp: await supportWhatsapp(),
+        feeNote: await db.getSetting('fee_note'),
+      })
+    );
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post('/payment/:studentId/:courseId', requireLogin, async (req, res, next) => {
+  try {
+    const student = await ownStudent(req, Number(req.params.studentId));
+    const course = courseById(req.params.courseId);
+    if (!student || !course) return res.status(404).send('পেজটি পাওয়া যায়নি।');
+    const method = (req.body.method || '').trim();
+    const sender = (req.body.sender_number || '').trim();
+    const trx = (req.body.trx_id || '').trim();
+    const amount = Number(req.body.amount) || 0;
+    if (!method || !sender || !trx || amount <= 0) {
+      return redirectMsg(
+        res,
+        `/payment/${student.id}/${course.id}`,
+        'সব তথ্য ঠিকভাবে দিন।',
+        false
+      );
+    }
+    const dup = await pool.query('SELECT id FROM payments WHERE trx_id = $1', [trx]);
+    if (dup.rows.length) {
+      return redirectMsg(
+        res,
+        `/payment/${student.id}/${course.id}`,
+        'এই TrxID আগেই ব্যবহার করা হয়েছে। সঠিক TrxID দিন।',
+        false
+      );
+    }
+    await pool.query(
+      `INSERT INTO enrollments (student_id, course, status) VALUES ($1, $2, 'pending')
+       ON CONFLICT (student_id, course) DO UPDATE SET status = CASE WHEN enrollments.status = 'active' THEN 'active' ELSE 'pending' END`,
+      [student.id, course.id]
+    );
+    await pool.query(
+      'INSERT INTO payments (student_id, course, method, sender_number, trx_id, amount) VALUES ($1,$2,$3,$4,$5,$6)',
+      [student.id, course.id, method, sender, trx, amount]
+    );
+    redirectMsg(
+      res,
+      '/dashboard',
+      'পেমেন্ট জমা হয়েছে। যাচাই শেষে ভর্তি চালু হবে।',
+      true
+    );
+  } catch (err) {
+    if (err.code === '23505') {
+      return redirectMsg(
+        res,
+        `/payment/${req.params.studentId}/${req.params.courseId}`,
+        'এই TrxID আগেই ব্যবহার করা হয়েছে। সঠিক TrxID দিন।',
+        false
+      );
+    }
+    next(err);
+  }
+});
+
+// ---------- classroom ----------
+async function activeEnrollment(studentId) {
+  const r = await pool.query(
+    "SELECT * FROM enrollments WHERE student_id = $1 AND status = 'active' ORDER BY course",
+    [studentId]
+  );
+  return r.rows;
+}
+
+app.get('/classroom/:studentId', requireLogin, async (req, res, next) => {
+  try {
+    const student = await ownStudent(req, Number(req.params.studentId));
+    if (!student) return res.status(404).send('পেজটি পাওয়া যায়নি।');
+    const actives = await activeEnrollment(student.id);
+    if (!actives.length) {
+      return redirectMsg(res, '/dashboard', 'এই শিক্ষার্থীর কোনো সক্রিয় ভর্তি নেই।', false);
+    }
+    let course = courseById(req.query.course);
+    if (!course || !actives.some((a) => a.course === course.id)) course = courseById(actives[0].course);
+    const mods = await pool.query('SELECT * FROM modules WHERE course = $1 ORDER BY sort, id', [
+      course.id,
+    ]);
+    const modules = [];
+    for (const m of mods.rows) {
+      const lessons = await pool.query(
+        `SELECT l.*, COALESCE(p.position_seconds, 0) AS position_seconds, COALESCE(p.completed, false) AS completed
+         FROM lessons l LEFT JOIN progress p ON p.lesson_id = l.id AND p.student_id = $1
+         WHERE l.module_id = $2 ORDER BY l.sort, l.id`,
+        [student.id, m.id]
+      );
+      modules.push({ ...m, lessons: lessons.rows });
+    }
+    res.send(
+      viewsUser.classroomPage({
+        student,
+        course,
+        modules,
+        user: req.guardian,
+        isAdmin: false,
+        supportWhatsapp: await supportWhatsapp(),
+      })
+    );
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.get('/lesson/:studentId/:lessonId', requireLogin, async (req, res, next) => {
+  try {
+    const student = await ownStudent(req, Number(req.params.studentId));
+    if (!student) return res.status(404).send('পেজটি পাওয়া যায়নি।');
+    const r = await pool.query(
+      `SELECT l.*, m.course FROM lessons l JOIN modules m ON m.id = l.module_id WHERE l.id = $1`,
+      [Number(req.params.lessonId)]
+    );
+    const lesson = r.rows[0];
+    if (!lesson) return res.status(404).send('পাঠটি পাওয়া যায়নি।');
+    const actives = await activeEnrollment(student.id);
+    if (!actives.some((a) => a.course === lesson.course)) {
+      return redirectMsg(res, '/dashboard', 'এই পাঠের জন্য সক্রিয় ভর্তি দরকার।', false);
+    }
+    const prog = await pool.query(
+      'SELECT * FROM progress WHERE student_id = $1 AND lesson_id = $2',
+      [student.id, lesson.id]
+    );
+    const p = prog.rows[0] || { position_seconds: 0, completed: false };
+    res.send(
+      viewsUser.lessonPage({
+        student,
+        course: courseById(lesson.course),
+        lesson: { ...lesson, position_seconds: p.position_seconds, completed: p.completed },
+        videoId: youtubeId(lesson.youtube_url),
+        user: req.guardian,
+        isAdmin: false,
+        supportWhatsapp: await supportWhatsapp(),
+      })
+    );
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post('/api/progress', requireLogin, async (req, res, next) => {
+  try {
+    const student = await ownStudent(req, Number(req.body.student_id));
+    if (!student) return res.status(403).json({ ok: false });
+    const lessonId = Number(req.body.lesson_id);
+    const pos = Math.max(0, Number(req.body.position_seconds) || 0);
+    const completed = !!req.body.completed;
+    await pool.query(
+      `INSERT INTO progress (student_id, lesson_id, position_seconds, completed, updated_at)
+       VALUES ($1, $2, $3, $4, now())
+       ON CONFLICT (student_id, lesson_id) DO UPDATE
+       SET position_seconds = EXCLUDED.position_seconds,
+           completed = progress.completed OR EXCLUDED.completed,
+           updated_at = now()`,
+      [student.id, lessonId, pos, completed]
+    );
+    res.json({ ok: true });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// ---------- leaderboard ----------
+async function leaderboardData(guardianId) {
+  const month = currentMonthKey();
+  const academy = await pool.query(
+    `SELECT s.name, COALESCE(SUM(p.points),0) AS points
+     FROM students s JOIN points_ledger p ON p.student_id = s.id
+     WHERE to_char(p.entry_date, 'YYYY-MM') = $1
+     GROUP BY s.id, s.name ORDER BY points DESC, s.name LIMIT 3`,
+    [month]
+  );
+  const perCourse = {};
+  for (const c of [1, 2, 3]) {
+    const r = await pool.query(
+      `SELECT s.name, COALESCE(SUM(p.points),0) AS points
+       FROM students s
+       JOIN enrollments e ON e.student_id = s.id AND e.course = $2
+       JOIN points_ledger p ON p.student_id = s.id
+       WHERE to_char(p.entry_date, 'YYYY-MM') = $1
+       GROUP BY s.id, s.name ORDER BY points DESC, s.name LIMIT 3`,
+      [month, c]
+    );
+    perCourse[c] = r.rows;
+  }
+  const ownRanks = [];
+  if (guardianId) {
+    const kids = await pool.query('SELECT * FROM students WHERE guardian_id = $1', [guardianId]);
+    for (const kid of kids.rows) {
+      const enr = await pool.query('SELECT course FROM enrollments WHERE student_id = $1', [kid.id]);
+      for (const e of enr.rows) {
+        const mine = await pool.query(
+          `SELECT COALESCE(SUM(points),0) AS s FROM points_ledger
+           WHERE student_id = $1 AND to_char(entry_date, 'YYYY-MM') = $2`,
+          [kid.id, month]
+        );
+        const myPoints = Number(mine.rows[0].s);
+        const above = await pool.query(
+          `SELECT COUNT(*) AS c FROM (
+             SELECT s.id, COALESCE(SUM(p.points),0) AS pts
+             FROM students s
+             JOIN enrollments en ON en.student_id = s.id AND en.course = $2
+             LEFT JOIN points_ledger p ON p.student_id = s.id AND to_char(p.entry_date, 'YYYY-MM') = $1
+             GROUP BY s.id
+           ) t WHERE t.pts > $3`,
+          [month, e.course, myPoints]
+        );
+        ownRanks.push({
+          studentName: kid.name,
+          course: e.course,
+          rank: Number(above.rows[0].c) + 1,
+          points: myPoints,
+        });
+      }
+    }
+  }
+  const [y, m] = month.split('-').map(Number);
+  return {
+    monthLabel: `${MONTH_BN[m - 1]} ${toBn(y)}`,
+    academyTop: academy.rows,
+    perCourse,
+    ownRanks,
+  };
+}
+
+app.get('/leaderboard', requireLogin, async (req, res, next) => {
+  try {
+    const data = await leaderboardData(req.guardian ? req.guardian.id : null);
+    res.send(
+      viewsUser.leaderboardPage({
+        data,
+        user: req.guardian,
+        isAdmin: !!(req.session && req.session.is_admin),
+        supportWhatsapp: await supportWhatsapp(),
+      })
+    );
+  } catch (err) {
+    next(err);
+  }
+});
+
+// ---------- admin ----------
+app.get('/admin', requireAdmin, async (req, res, next) => {
+  try {
+    const payments = await pool.query(
+      `SELECT p.*, s.name AS student_name, g.email AS guardian_email
+       FROM payments p
+       JOIN students s ON s.id = p.student_id
+       JOIN guardians g ON g.id = s.guardian_id
+       ORDER BY (p.status = 'pending') DESC, p.id DESC LIMIT 100`
+    );
+    res.send(viewsAdmin.paymentsPage({ payments: payments.rows, msg: flash(req) }));
+  } catch (err) {
+    next(err);
+  }
+});
+
+async function activateEnrollment(studentId, course, months, client) {
+  const q = client || pool;
+  const today = dhakaToday().ymd;
+  const existing = await q.query(
+    'SELECT * FROM enrollments WHERE student_id = $1 AND course = $2',
+    [studentId, course]
+  );
+  const e = existing.rows[0];
+  if (e && e.status === 'active' && e.ends_on && String(e.ends_on).slice(0, 10) >= today) {
+    await q.query(
+      `UPDATE enrollments SET months = months + $2,
+         ends_on = (ends_on + make_interval(months => $2))::date
+       WHERE id = $1`,
+      [e.id, months]
+    );
+  } else if (e) {
+    await q.query(
+      `UPDATE enrollments SET status = 'active', months = $2, starts_on = $3::date,
+         ends_on = ($3::date + make_interval(months => $2))::date WHERE id = $1`,
+      [e.id, months, today]
+    );
+  } else {
+    await q.query(
+      `INSERT INTO enrollments (student_id, course, status, months, starts_on, ends_on)
+       VALUES ($1, $2, 'active', $3, $4::date, ($4::date + make_interval(months => $3))::date)`,
+      [studentId, course, months, today]
+    );
+  }
+}
+
+app.post('/admin/payments/:id/approve', requireAdmin, async (req, res, next) => {
+  try {
+    const p = await pool.query('SELECT * FROM payments WHERE id = $1', [Number(req.params.id)]);
+    const payment = p.rows[0];
+    if (!payment || payment.status !== 'pending') {
+      return redirectMsg(res, '/admin', 'এই পেমেন্টটি আগেই যাচাই করা হয়েছে।', false);
+    }
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query(
+        "UPDATE payments SET status = 'approved', reviewed_at = now() WHERE id = $1",
+        [payment.id]
+      );
+      await activateEnrollment(payment.student_id, payment.course, 1, client);
+      await client.query('INSERT INTO notifications (student_id, body) VALUES ($1, $2)', [
+        payment.student_id,
+        'আপনার ফি যাচাই সম্পন্ন হয়েছে, ভর্তি চালু হয়েছে।',
+      ]);
+      await client.query('COMMIT');
+    } catch (e) {
+      await client.query('ROLLBACK');
+      throw e;
+    } finally {
+      client.release();
+    }
+    redirectMsg(res, '/admin', 'পেমেন্ট অনুমোদিত হয়েছে, ভর্তি চালু হয়েছে।', true);
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post('/admin/payments/:id/reject', requireAdmin, async (req, res, next) => {
+  try {
+    const p = await pool.query('SELECT * FROM payments WHERE id = $1', [Number(req.params.id)]);
+    const payment = p.rows[0];
+    if (!payment || payment.status !== 'pending') {
+      return redirectMsg(res, '/admin', 'এই পেমেন্টটি আগেই যাচাই করা হয়েছে।', false);
+    }
+    await pool.query(
+      "UPDATE payments SET status = 'rejected', reviewed_at = now() WHERE id = $1",
+      [payment.id]
+    );
+    await db.notify(payment.student_id, 'আপনার জমা দেওয়া ফি যাচাইয়ে মেলেনি। অনুগ্রহ করে সঠিক তথ্য দিয়ে আবার জমা দিন।');
+    redirectMsg(res, '/admin', 'পেমেন্ট বাতিল করা হয়েছে।', true);
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.get('/admin/families', requireAdmin, async (req, res, next) => {
+  try {
+    const gs = await pool.query('SELECT * FROM guardians ORDER BY id');
+    const families = [];
+    for (const g of gs.rows) {
+      const kids = await pool.query('SELECT * FROM students WHERE guardian_id = $1 ORDER BY id', [g.id]);
+      const children = [];
+      for (const s of kids.rows) {
+        const enr = await pool.query('SELECT * FROM enrollments WHERE student_id = $1', [s.id]);
+        const pts = await pool.query(
+          'SELECT COALESCE(SUM(points),0) AS s FROM points_ledger WHERE student_id = $1',
+          [s.id]
+        );
+        children.push({ ...s, enrollments: enr.rows, points_total: Number(pts.rows[0].s) });
+      }
+      families.push({ ...g, children });
+    }
+    res.send(viewsAdmin.familiesPage({ families, msg: flash(req) }));
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post('/admin/enroll', requireAdmin, async (req, res, next) => {
+  try {
+    const studentId = Number(req.body.student_id);
+    const course = Number(req.body.course);
+    const months = Math.max(1, Number(req.body.months) || 1);
+    await activateEnrollment(studentId, course, months);
+    await db.notify(studentId, 'আপনার ভর্তি চালু করা হয়েছে।');
+    redirectMsg(res, '/admin/families', 'ভর্তি চালু করা হয়েছে।', true);
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post('/admin/delete-child', requireAdmin, async (req, res, next) => {
+  try {
+    await pool.query('DELETE FROM students WHERE id = $1', [Number(req.body.student_id)]);
+    redirectMsg(res, '/admin/families', 'শিক্ষার্থী মুছে ফেলা হয়েছে।', true);
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post('/admin/delete-guardian', requireAdmin, async (req, res, next) => {
+  try {
+    const gid = Number(req.body.guardian_id);
+    const g = await pool.query('SELECT * FROM guardians WHERE id = $1', [gid]);
+    if (g.rows[0] && ADMIN_EMAIL && g.rows[0].email.toLowerCase() === ADMIN_EMAIL) {
+      return redirectMsg(res, '/admin/families', 'অ্যাডমিন অ্যাকাউন্ট মোছা যাবে না।', false);
+    }
+    await pool.query('DELETE FROM guardians WHERE id = $1', [gid]);
+    redirectMsg(res, '/admin/families', 'অভিভাবকের অ্যাকাউন্ট মুছে ফেলা হয়েছে।', true);
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.get('/admin/points', requireAdmin, async (req, res, next) => {
+  try {
+    const all = await pool.query('SELECT * FROM students ORDER BY id');
+    const students = [];
+    for (const s of all.rows) {
+      const enr = await pool.query(
+        "SELECT course FROM enrollments WHERE student_id = $1 AND status = 'active'",
+        [s.id]
+      );
+      students.push({ ...s, active_courses: enr.rows.map((r) => r.course) });
+    }
+    res.send(
+      viewsAdmin.pointsPage({ students, today: dhakaToday().ymd, msg: flash(req) })
+    );
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post('/admin/points/award', requireAdmin, async (req, res, next) => {
+  try {
+    const studentId = Number(req.body.student_id);
+    const date = req.body.entry_date || dhakaToday().ymd;
+    const kind = req.body.kind || 'daily';
+    let points = Number(req.body.points) || 0;
+    if (kind === 'daily') points = Math.max(0, Math.min(10, points));
+    if (kind === 'absence') points = 0;
+    const reason = (req.body.reason || '').trim();
+    await pool.query(
+      'INSERT INTO points_ledger (student_id, entry_date, points, reason, kind) VALUES ($1, $2::date, $3, $4, $5)',
+      [studentId, date, points, reason, kind]
+    );
+    await db.notify(
+      studentId,
+      `আপনি ${toBn(points)} মধু পয়েন্ট পেয়েছেন।${reason ? ' শিক্ষকের মতামত : ' + reason : ''}`
+    );
+    redirectMsg(res, '/admin/points', 'পয়েন্ট দেওয়া হয়েছে।', true);
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post('/admin/points/daily', requireAdmin, async (req, res, next) => {
+  try {
+    const course = Number(req.body.course);
+    const date = req.body.entry_date || dhakaToday().ymd;
+    const enrolled = await pool.query(
+      "SELECT s.* FROM students s JOIN enrollments e ON e.student_id = s.id WHERE e.course = $1 AND e.status = 'active'",
+      [course]
+    );
+    for (const s of enrolled.rows) {
+      const absent = req.body[`absent_${s.id}`] === '1';
+      let points = Number(req.body[`points_${s.id}`]) || 0;
+      points = absent ? 0 : Math.max(0, Math.min(10, points));
+      const feedback = (req.body[`feedback_${s.id}`] || '').trim();
+      const reason = absent
+        ? 'অনুপস্থিত'
+        : feedback || 'দৈনিক পড়া (আগের দিনের পড়া ও আজকের পড়া)';
+      await pool.query(
+        'INSERT INTO points_ledger (student_id, entry_date, points, reason, kind) VALUES ($1, $2::date, $3, $4, $5)',
+        [s.id, date, points, reason, absent ? 'absence' : 'daily']
+      );
+      await db.notify(
+        s.id,
+        absent
+          ? 'আজ আপনি ক্লাসে অনুপস্থিত ছিলেন, তাই কোনো পয়েন্ট পাননি।'
+          : `আজ আপনি ${toBn(points)} মধু পয়েন্ট পেয়েছেন।${feedback ? ' শিক্ষকের মতামত : ' + feedback : ''}`
+      );
+    }
+    redirectMsg(res, '/admin/points', 'দৈনিক পয়েন্ট সংরক্ষণ করা হয়েছে।', true);
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post('/admin/notes', requireAdmin, async (req, res, next) => {
+  try {
+    const studentId = Number(req.body.student_id);
+    const kind = req.body.kind === 'feedback' ? 'feedback' : 'note';
+    const body = (req.body.body || '').trim();
+    if (!body) return redirectMsg(res, '/admin/points', 'নোটের লেখা দিন।', false);
+    await pool.query('INSERT INTO notes (student_id, kind, body) VALUES ($1, $2, $3)', [
+      studentId,
+      kind,
+      body,
+    ]);
+    await db.notify(studentId, 'শিক্ষক আপনার জন্য একটি নোট দিয়েছেন। ড্যাশবোর্ডে দেখুন।');
+    redirectMsg(res, '/admin/points', 'নোট পাঠানো হয়েছে।', true);
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.get('/admin/content', requireAdmin, async (req, res, next) => {
+  try {
+    const mods = await pool.query('SELECT * FROM modules ORDER BY course, sort, id');
+    const modules = [];
+    for (const m of mods.rows) {
+      const lessons = await pool.query(
+        'SELECT * FROM lessons WHERE module_id = $1 ORDER BY sort, id',
+        [m.id]
+      );
+      modules.push({ ...m, lessons: lessons.rows });
+    }
+    res.send(viewsAdmin.contentPage({ modules, msg: flash(req) }));
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post('/admin/modules', requireAdmin, async (req, res, next) => {
+  try {
+    const title = (req.body.title || '').trim();
+    const course = Number(req.body.course);
+    if (title) {
+      await pool.query('INSERT INTO modules (course, title) VALUES ($1, $2)', [course, title]);
+    }
+    redirectMsg(res, '/admin/content', 'মডিউল যোগ করা হয়েছে।', true);
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post('/admin/modules/delete', requireAdmin, async (req, res, next) => {
+  try {
+    await pool.query('DELETE FROM modules WHERE id = $1', [Number(req.body.module_id)]);
+    redirectMsg(res, '/admin/content', 'মডিউল মুছে ফেলা হয়েছে।', true);
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post('/admin/lessons', requireAdmin, async (req, res, next) => {
+  try {
+    const title = (req.body.title || '').trim();
+    if (!title) return redirectMsg(res, '/admin/content', 'পাঠের শিরোনাম দিন।', false);
+    const existing = await pool.query(
+      'SELECT id FROM lessons WHERE module_id = $1 AND title = $2',
+      [Number(req.body.module_id), title]
+    );
+    const fields = [
+      title,
+      req.body.lesson_type === 'live' ? 'live' : 'video',
+      (req.body.youtube_url || '').trim(),
+      (req.body.meet_link || '').trim(),
+      (req.body.pdf_url || '').trim(),
+      req.body.class_date || null,
+    ];
+    if (existing.rows.length) {
+      await pool.query(
+        'UPDATE lessons SET lesson_type = $2, youtube_url = $3, meet_link = $4, pdf_url = $5, class_date = $6 WHERE id = $1',
+        [existing.rows[0].id, ...fields.slice(1)]
+      );
+    } else {
+      await pool.query(
+        'INSERT INTO lessons (module_id, title, lesson_type, youtube_url, meet_link, pdf_url, class_date) VALUES ($1,$2,$3,$4,$5,$6,$7)',
+        [Number(req.body.module_id), ...fields]
+      );
+    }
+    redirectMsg(res, '/admin/content', 'পাঠ সংরক্ষণ করা হয়েছে।', true);
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post('/admin/lessons/delete', requireAdmin, async (req, res, next) => {
+  try {
+    await pool.query('DELETE FROM lessons WHERE id = $1', [Number(req.body.lesson_id)]);
+    redirectMsg(res, '/admin/content', 'পাঠ মুছে ফেলা হয়েছে।', true);
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.get('/admin/announcements', requireAdmin, async (req, res, next) => {
+  try {
+    const ann = await pool.query('SELECT * FROM announcements ORDER BY start_date DESC, id DESC');
+    res.send(
+      viewsAdmin.announcementsPage({
+        announcements: ann.rows,
+        today: dhakaToday().ymd,
+        msg: flash(req),
+      })
+    );
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post('/admin/announcements', requireAdmin, async (req, res, next) => {
+  try {
+    const title = (req.body.title || '').trim();
+    if (!title) return redirectMsg(res, '/admin/announcements', 'শিরোনাম দিন।', false);
+    await pool.query(
+      'INSERT INTO announcements (title, body, start_date, end_date) VALUES ($1, $2, $3::date, $4::date)',
+      [title, (req.body.body || '').trim(), req.body.start_date, req.body.end_date || null]
+    );
+    redirectMsg(res, '/admin/announcements', 'ঘোষণা প্রকাশ করা হয়েছে।', true);
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post('/admin/announcements/toggle', requireAdmin, async (req, res, next) => {
+  try {
+    await pool.query('UPDATE announcements SET is_active = NOT is_active WHERE id = $1', [
+      Number(req.body.id),
+    ]);
+    redirectMsg(res, '/admin/announcements', 'ঘোষণার অবস্থা বদলানো হয়েছে।', true);
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post('/admin/announcements/delete', requireAdmin, async (req, res, next) => {
+  try {
+    await pool.query('DELETE FROM announcements WHERE id = $1', [Number(req.body.id)]);
+    redirectMsg(res, '/admin/announcements', 'ঘোষণা মুছে ফেলা হয়েছে।', true);
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.get('/admin/settings', requireAdmin, async (req, res, next) => {
+  try {
+    const settings = {
+      group_link_1: await db.getSetting('group_link_1'),
+      group_link_2: await db.getSetting('group_link_2'),
+      group_link_3: await db.getSetting('group_link_3'),
+      fee_note: await db.getSetting('fee_note'),
+      support_whatsapp: await db.getSetting('support_whatsapp'),
+    };
+    res.send(viewsAdmin.settingsPage({ settings, msg: flash(req) }));
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post('/admin/settings', requireAdmin, async (req, res, next) => {
+  try {
+    for (const key of ['group_link_1', 'group_link_2', 'group_link_3', 'fee_note', 'support_whatsapp']) {
+      if (req.body[key] !== undefined) await db.setSetting(key, String(req.body[key]).trim());
+    }
+    redirectMsg(res, '/admin/settings', 'সেটিংস সংরক্ষণ করা হয়েছে।', true);
+  } catch (err) {
+    next(err);
+  }
+});
+
+// ---------- errors and boot ----------
+app.use((req, res) => {
+  res.status(404).send('পেজটি পাওয়া যায়নি। <a href="/">হোমে যান</a>');
+});
+
+app.use((err, req, res, next) => {
+  console.error(err);
+  res.status(500).send('সার্ভারে সমস্যা হয়েছে। কিছুক্ষণ পরে আবার চেষ্টা করুন।');
+});
+
+const PORT = process.env.PORT || 3000;
+
+db.migrate()
+  .then(() => {
+    app.listen(PORT, () => {
+      console.log(`Arabi Bondhu Academy website listening on port ${PORT}`);
+    });
+  })
+  .catch((err) => {
+    console.error('Database migration failed:', err);
+    process.exit(1);
+  });
