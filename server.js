@@ -1126,13 +1126,19 @@ app.use((err, req, res, next) => {
 
 const PORT = process.env.PORT || 3000;
 
-db.migrate()
-  .then(() => {
-    app.listen(PORT, () => {
-      console.log(`Arabi Bondhu Academy website listening on port ${PORT}`);
+const ready = db.migrate();
+
+if (require.main === module) {
+  ready
+    .then(() => {
+      app.listen(PORT, () => {
+        console.log(`Arabi Bondhu Academy website listening on port ${PORT}`);
+      });
+    })
+    .catch((err) => {
+      console.error('Database migration failed:', err);
+      process.exit(1);
     });
-  })
-  .catch((err) => {
-    console.error('Database migration failed:', err);
-    process.exit(1);
-  });
+}
+
+module.exports = { app, ready };
