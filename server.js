@@ -14,6 +14,9 @@ const viewsUser = require('./lib/views-user');
 const viewsAdmin = require('./lib/views-admin');
 
 const app = express();
+// Behind Netlify's proxy the real client IP arrives in X-Forwarded-For;
+// trusting it keeps the login rate limiter keyed to the actual visitor.
+app.set('trust proxy', true);
 app.use(express.urlencoded({ extended: true }));
 app.use(express.json());
 app.use(express.static(path.join(__dirname, 'public')));
@@ -51,9 +54,13 @@ async function attachSession(req, res, next) {
 app.use(attachSession);
 
 function setSessionCookie(res, token) {
+  const req = res.req;
+  const isHttps =
+    (req && req.headers && req.headers['x-forwarded-proto'] === 'https') ||
+    (req && req.protocol === 'https');
   res.setHeader(
     'Set-Cookie',
-    `aba_session=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${30 * 24 * 3600}`
+    `aba_session=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${30 * 24 * 3600}${isHttps ? '; Secure' : ''}`
   );
 }
 
@@ -152,30 +159,37 @@ app.get('/register', (req, res) => {
   res.send(views.registerPage({ msg: flash(req), user: null, isAdmin: false }));
 });
 
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
 app.post('/register', async (req, res, next) => {
   try {
     const name = (req.body.name || '').trim();
     const email = (req.body.email || '').trim().toLowerCase();
     const mobile = (req.body.mobile || '').trim() || null;
     const password = req.body.password || '';
-    if (!name || !email || password.length < 6) {
-      return res.send(
+    const password2 = req.body.password2 || '';
+    const values = { name, email, mobile: mobile || '' };
+    const fail = (text) =>
+      res.send(
         views.registerPage({
-          msg: { type: 'err', text: 'সব তথ্য ঠিকভাবে দিন। পাসওয়ার্ড কমপক্ষে ৬ অক্ষরের হতে হবে।' },
+          msg: { type: 'err', text },
           user: null,
           isAdmin: false,
+          values,
         })
       );
+    if (!name || !email || password.length < 6) {
+      return fail('সব তথ্য ঠিকভাবে দিন। পাসওয়ার্ড কমপক্ষে ৬ অক্ষরের হতে হবে।');
+    }
+    if (!EMAIL_RE.test(email)) {
+      return fail('সঠিক ইমেইল ঠিকানা দিন। ইমেইলে @ ও ডোমেইন থাকতে হবে, যেমন name@example.com।');
+    }
+    if (password2 && password !== password2) {
+      return fail('দুটি পাসওয়ার্ড মেলেনি। দুইবার একই পাসওয়ার্ড লিখুন।');
     }
     const existing = await pool.query('SELECT id FROM guardians WHERE email = $1', [email]);
     if (existing.rows.length) {
-      return res.send(
-        views.registerPage({
-          msg: { type: 'err', text: 'এই ইমেইল দিয়ে আগেই অ্যাকাউন্ট খোলা হয়েছে। লগইন করুন।' },
-          user: null,
-          isAdmin: false,
-        })
-      );
+      return fail('এই ইমেইল দিয়ে আগেই অ্যাকাউন্ট খোলা হয়েছে। লগইন করুন।');
     }
     const accountCode = await db.nextPublicId('guardian');
     const hash = await bcrypt.hash(password, 10);
@@ -208,6 +222,7 @@ app.post('/login', async (req, res, next) => {
           msg: { type: 'err', text: 'অনেকবার ভুল চেষ্টা হয়েছে। কিছুক্ষণ পরে আবার চেষ্টা করুন।' },
           user: null,
           isAdmin: false,
+          email,
         })
       );
     }
@@ -226,6 +241,7 @@ app.post('/login', async (req, res, next) => {
           msg: { type: 'err', text: 'ইমেইল বা পাসওয়ার্ড ঠিক হয়নি। আবার চেষ্টা করুন।' },
           user: null,
           isAdmin: false,
+          email,
         })
       );
     }
@@ -368,7 +384,8 @@ app.post('/profile', requireLogin, async (req, res, next) => {
 app.post('/children', requireLogin, async (req, res, next) => {
   try {
     const name = (req.body.name || '').trim();
-    const age = req.body.age ? Number(req.body.age) : null;
+    const ageNum = Number(req.body.age);
+    const age = req.body.age && Number.isFinite(ageNum) ? ageNum : null;
     const schoolClass = (req.body.school_class || '').trim();
     if (!name) return redirectMsg(res, '/dashboard', 'সন্তানের নাম দিন।', false);
     const code = await db.nextPublicId('student');
@@ -420,6 +437,14 @@ app.post('/admission/:studentId/:courseId', requireLogin, async (req, res, next)
     const student = await ownStudent(req, Number(req.params.studentId));
     const course = courseById(req.params.courseId);
     if (!student || !course) return res.status(404).send('পেজটি পাওয়া যায়নি।');
+    if (!(req.body.guardian_name || '').trim() || !(req.body.whatsapp || '').trim()) {
+      return redirectMsg(
+        res,
+        `/admission/${student.id}/${course.id}`,
+        'অভিভাবকের নাম ও WhatsApp নম্বর অবশ্যই দিন।',
+        false
+      );
+    }
     await pool.query(
       `INSERT INTO admission_forms (student_id, course, guardian_name, whatsapp, district_area, full_address, school_class, prior_qaida, reading_level, comment)
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
@@ -1114,9 +1139,22 @@ app.post('/admin/settings', requireAdmin, async (req, res, next) => {
   }
 });
 
+// Convenience redirect: course list lives on the homepage.
+app.get('/courses', (req, res) => res.redirect('/#courses'));
+
 // ---------- errors and boot ----------
-app.use((req, res) => {
-  res.status(404).send('পেজটি পাওয়া যায়নি। <a href="/">হোমে যান</a>');
+app.use(async (req, res) => {
+  res
+    .status(404)
+    .send(
+      views.layout({
+        title: 'পেজ পাওয়া যায়নি',
+        user: req.guardian || null,
+        isAdmin: !!(req.session && req.session.is_admin),
+        body: '<h2 style="color:var(--deep)">পেজটি পাওয়া যায়নি</h2><p>আপনি যে পেজটি খুঁজছেন তা নেই বা সরানো হয়েছে।</p><p><a class="btn" href="/">হোমে যান</a></p>',
+        supportWhatsapp: await supportWhatsapp().catch(() => ''),
+      })
+    );
 });
 
 app.use((err, req, res, next) => {
