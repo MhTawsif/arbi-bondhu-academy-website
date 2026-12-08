@@ -90,6 +90,31 @@ function redirectMsg(res, base, text, ok) {
   res.redirect(`${base}${sep}msg=${encodeURIComponent(text)}&t=${ok ? 'ok' : 'err'}`);
 }
 
+// Branded error page (site design) instead of bare plain text.
+async function sendBrandedError(req, res, status, heading, text) {
+  let wa = '';
+  try {
+    wa = await supportWhatsapp();
+  } catch (e) {
+    wa = '';
+  }
+  res
+    .status(status)
+    .send(
+      views.layout({
+        title: heading,
+        user: req.guardian || null,
+        isAdmin: !!(req.session && req.session.is_admin),
+        body: `<h2 style="color:var(--deep)">${heading}</h2><p>${text}</p><p><a class="btn" href="/">হোমে যান</a></p>`,
+        supportWhatsapp: wa,
+      })
+    );
+}
+
+function send404(req, res) {
+  return sendBrandedError(req, res, 404, 'পেজটি পাওয়া যায়নি', 'আপনি যে পেজটি খুঁজছেন তা নেই বা সরানো হয়েছে।');
+}
+
 // ---------- login rate limiting ----------
 const loginAttempts = new Map();
 function loginRateLimited(key) {
@@ -139,7 +164,7 @@ app.get('/', async (req, res, next) => {
 app.get('/course/:id', async (req, res, next) => {
   try {
     const course = courseById(req.params.id);
-    if (!course) return res.status(404).send('পেজটি পাওয়া যায়নি।');
+    if (!course) return send404(req, res);
     res.send(
       views.coursePage({
         course,
@@ -184,7 +209,7 @@ app.post('/register', async (req, res, next) => {
     if (!EMAIL_RE.test(email)) {
       return fail('সঠিক ইমেইল ঠিকানা দিন। ইমেইলে @ ও ডোমেইন থাকতে হবে, যেমন name@example.com।');
     }
-    if (password2 && password !== password2) {
+    if (password !== password2) {
       return fail('দুটি পাসওয়ার্ড মেলেনি। দুইবার একই পাসওয়ার্ড লিখুন।');
     }
     const existing = await pool.query('SELECT id FROM guardians WHERE email = $1', [email]);
@@ -402,7 +427,7 @@ app.post('/children', requireLogin, async (req, res, next) => {
 app.post('/dashboard/notifications/read', requireLogin, async (req, res, next) => {
   try {
     const student = await ownStudent(req, Number(req.body.student_id));
-    if (!student) return res.status(403).send('অনুমতি নেই।');
+    if (!student) return sendBrandedError(req, res, 403, 'অনুমতি নেই', 'এই কাজটি করার অনুমতি আপনার নেই।');
     await pool.query('UPDATE notifications SET is_read = true WHERE student_id = $1', [student.id]);
     res.redirect('/dashboard');
   } catch (err) {
@@ -415,7 +440,7 @@ app.get('/admission/:studentId/:courseId', requireLogin, async (req, res, next) 
   try {
     const student = await ownStudent(req, Number(req.params.studentId));
     const course = courseById(req.params.courseId);
-    if (!student || !course) return res.status(404).send('পেজটি পাওয়া যায়নি।');
+    if (!student || !course) return send404(req, res);
     res.send(
       viewsUser.admissionPage({
         student,
@@ -436,7 +461,7 @@ app.post('/admission/:studentId/:courseId', requireLogin, async (req, res, next)
   try {
     const student = await ownStudent(req, Number(req.params.studentId));
     const course = courseById(req.params.courseId);
-    if (!student || !course) return res.status(404).send('পেজটি পাওয়া যায়নি।');
+    if (!student || !course) return send404(req, res);
     if (!(req.body.guardian_name || '').trim() || !(req.body.whatsapp || '').trim()) {
       return redirectMsg(
         res,
@@ -481,7 +506,7 @@ app.get('/payment/:studentId/:courseId', requireLogin, async (req, res, next) =>
   try {
     const student = await ownStudent(req, Number(req.params.studentId));
     const course = courseById(req.params.courseId);
-    if (!student || !course) return res.status(404).send('পেজটি পাওয়া যায়নি।');
+    if (!student || !course) return send404(req, res);
     res.send(
       viewsUser.paymentPage({
         student,
@@ -502,7 +527,7 @@ app.post('/payment/:studentId/:courseId', requireLogin, async (req, res, next) =
   try {
     const student = await ownStudent(req, Number(req.params.studentId));
     const course = courseById(req.params.courseId);
-    if (!student || !course) return res.status(404).send('পেজটি পাওয়া যায়নি।');
+    if (!student || !course) return send404(req, res);
     const method = (req.body.method || '').trim();
     const sender = (req.body.sender_number || '').trim();
     const trx = (req.body.trx_id || '').trim();
@@ -564,7 +589,7 @@ async function activeEnrollment(studentId) {
 app.get('/classroom/:studentId', requireLogin, async (req, res, next) => {
   try {
     const student = await ownStudent(req, Number(req.params.studentId));
-    if (!student) return res.status(404).send('পেজটি পাওয়া যায়নি।');
+    if (!student) return send404(req, res);
     const actives = await activeEnrollment(student.id);
     if (!actives.length) {
       return redirectMsg(res, '/dashboard', 'এই শিক্ষার্থীর কোনো সক্রিয় ভর্তি নেই।', false);
@@ -602,13 +627,13 @@ app.get('/classroom/:studentId', requireLogin, async (req, res, next) => {
 app.get('/lesson/:studentId/:lessonId', requireLogin, async (req, res, next) => {
   try {
     const student = await ownStudent(req, Number(req.params.studentId));
-    if (!student) return res.status(404).send('পেজটি পাওয়া যায়নি।');
+    if (!student) return send404(req, res);
     const r = await pool.query(
       `SELECT l.*, m.course FROM lessons l JOIN modules m ON m.id = l.module_id WHERE l.id = $1`,
       [Number(req.params.lessonId)]
     );
     const lesson = r.rows[0];
-    if (!lesson) return res.status(404).send('পাঠটি পাওয়া যায়নি।');
+    if (!lesson) return send404(req, res);
     const actives = await activeEnrollment(student.id);
     if (!actives.some((a) => a.course === lesson.course)) {
       return redirectMsg(res, '/dashboard', 'এই পাঠের জন্য সক্রিয় ভর্তি দরকার।', false);
@@ -1157,9 +1182,20 @@ app.use(async (req, res) => {
     );
 });
 
-app.use((err, req, res, next) => {
+app.use(async (err, req, res, next) => {
   console.error(err);
-  res.status(500).send('সার্ভারে সমস্যা হয়েছে। কিছুক্ষণ পরে আবার চেষ্টা করুন।');
+  if (res.headersSent) return next(err);
+  try {
+    await sendBrandedError(
+      req,
+      res,
+      500,
+      'সার্ভারে সমস্যা হয়েছে',
+      'দুঃখিত, একটি সমস্যা হয়েছে। কিছুক্ষণ পরে আবার চেষ্টা করুন। সমস্যা থাকলে WhatsApp সাপোর্টে যোগাযোগ করুন।'
+    );
+  } catch (e) {
+    res.status(500).send('সার্ভারে সমস্যা হয়েছে। কিছুক্ষণ পরে আবার চেষ্টা করুন।');
+  }
 });
 
 const PORT = process.env.PORT || 3000;
