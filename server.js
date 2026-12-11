@@ -17,9 +17,20 @@ const app = express();
 // Behind Netlify's proxy the real client IP arrives in X-Forwarded-For;
 // trusting it keeps the login rate limiter keyed to the actual visitor.
 app.set('trust proxy', true);
+app.disable('x-powered-by');
+// Baseline security headers on every response (pages, static files, errors).
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  next();
+});
 app.use(express.urlencoded({ extended: true }));
 app.use(express.json());
-app.use(express.static(path.join(__dirname, 'public')));
+// Static assets are only logos, favicons and robots.txt; a week of browser
+// caching keeps repeat visits fast without hiding content updates.
+app.use(express.static(path.join(__dirname, 'public'), { maxAge: '7d' }));
 
 const ADMIN_EMAIL = (process.env.ADMIN_EMAIL || '').toLowerCase();
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || '';
@@ -1166,6 +1177,17 @@ app.post('/admin/settings', requireAdmin, async (req, res, next) => {
 
 // Convenience redirect: course list lives on the homepage.
 app.get('/courses', (req, res) => res.redirect('/#courses'));
+
+// Sitemap of the public pages only, so search engines find every course.
+app.get('/sitemap.xml', (req, res) => {
+  const urls = ['/', '/course/1', '/course/2', '/course/3', '/register', '/login'];
+  const body =
+    '<?xml version="1.0" encoding="UTF-8"?>\n' +
+    '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n' +
+    urls.map((u) => `  <url><loc>https://arbibondhu.com${u}</loc></url>`).join('\n') +
+    '\n</urlset>\n';
+  res.type('application/xml').send(body);
+});
 
 // ---------- errors and boot ----------
 app.use(async (req, res) => {
