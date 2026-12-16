@@ -692,47 +692,95 @@ app.post('/api/progress', requireLogin, async (req, res, next) => {
   }
 });
 
-// ---------- leaderboard ----------
-async function leaderboardData(guardianId) {
+// ---------- Madhu Points Board ----------
+// Board name and shape set by স্যার on 2026-12-16: মধু পয়েন্ট বোর্ড, top 3
+// full names on a podium with the Arabi Bondhu crown for first place,
+// four filters (overall, Course 1, 2, 3), the rest in serial below.
+function monthLabelOf(month) {
+  const [y, m] = month.split('-').map(Number);
+  return `${MONTH_BN[m - 1]} ${toBn(y)}`;
+}
+
+function shiftMonth(month, delta) {
+  const [y, m] = month.split('-').map(Number);
+  const d = new Date(Date.UTC(y, m - 1 + delta, 1));
+  return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
+}
+
+async function pointsBoardData(guardianId, filter) {
   const month = currentMonthKey();
-  const academy = await pool.query(
-    `SELECT s.name, COALESCE(SUM(p.points),0) AS points
-     FROM students s JOIN points_ledger p ON p.student_id = s.id
-     WHERE to_char(p.entry_date, 'YYYY-MM') = $1
-     GROUP BY s.id, s.name ORDER BY points DESC, s.name LIMIT 3`,
-    [month]
-  );
-  const perCourse = {};
-  for (const c of [1, 2, 3]) {
-    const r = await pool.query(
-      `SELECT s.name, COALESCE(SUM(p.points),0) AS points
-       FROM students s
-       JOIN enrollments e ON e.student_id = s.id AND e.course = $2
-       JOIN points_ledger p ON p.student_id = s.id
-       WHERE to_char(p.entry_date, 'YYYY-MM') = $1
-       GROUP BY s.id, s.name ORDER BY points DESC, s.name LIMIT 3`,
-      [month, c]
-    );
-    perCourse[c] = r.rows;
-  }
+  const courseFilter = ['1', '2', '3'].includes(filter) ? Number(filter) : null;
+  // Course view: only students enrolled in that course, points counted
+  // from that course's entries; old entries without a course still count
+  // so history is never lost. Overall: every student with points, with
+  // their active course shown.
+  const rowsRes = courseFilter
+    ? await pool.query(
+        `SELECT s.id AS student_id, s.name, COALESCE(SUM(p.points),0) AS points,
+                COUNT(p.id) AS entry_count
+         FROM students s
+         JOIN enrollments e ON e.student_id = s.id AND e.course = $2 AND e.status = 'active'
+         LEFT JOIN points_ledger p ON p.student_id = s.id
+           AND to_char(p.entry_date, 'YYYY-MM') = $1
+           AND (p.course = $2 OR p.course IS NULL)
+         GROUP BY s.id, s.name
+         ORDER BY points DESC, s.name`,
+        [month, courseFilter]
+      )
+    : await pool.query(
+        `SELECT s.id AS student_id, s.name, COALESCE(SUM(p.points),0) AS points,
+                MIN(e.course) AS course, COUNT(p.id) AS entry_count
+         FROM students s
+         JOIN points_ledger p ON p.student_id = s.id
+           AND to_char(p.entry_date, 'YYYY-MM') = $1
+         LEFT JOIN enrollments e ON e.student_id = s.id AND e.status = 'active'
+         GROUP BY s.id, s.name
+         ORDER BY points DESC, s.name`,
+        [month]
+      );
+  const rows = [];
+  let lastPoints = null;
+  let lastRank = 0;
+  rowsRes.rows.filter((r) => Number(r.entry_count) > 0).forEach((r, i) => {
+    const points = Number(r.points);
+    const rank = points === lastPoints ? lastRank : i + 1;
+    lastPoints = points;
+    lastRank = rank;
+    const course = courseFilter || r.course;
+    rows.push({
+      student_id: r.student_id,
+      name: r.name,
+      points,
+      rank,
+      course_title: course && courseById(course) ? courseById(course).title : '',
+    });
+  });
+  const ownIds = [];
   const ownRanks = [];
   if (guardianId) {
     const kids = await pool.query('SELECT * FROM students WHERE guardian_id = $1', [guardianId]);
     for (const kid of kids.rows) {
-      const enr = await pool.query('SELECT course FROM enrollments WHERE student_id = $1', [kid.id]);
+      ownIds.push(kid.id);
+      const enr = await pool.query(
+        "SELECT course FROM enrollments WHERE student_id = $1 AND status = 'active'",
+        [kid.id]
+      );
       for (const e of enr.rows) {
         const mine = await pool.query(
           `SELECT COALESCE(SUM(points),0) AS s FROM points_ledger
-           WHERE student_id = $1 AND to_char(entry_date, 'YYYY-MM') = $2`,
-          [kid.id, month]
+           WHERE student_id = $1 AND to_char(entry_date, 'YYYY-MM') = $2
+             AND (course = $3 OR course IS NULL)`,
+          [kid.id, month, e.course]
         );
         const myPoints = Number(mine.rows[0].s);
         const above = await pool.query(
           `SELECT COUNT(*) AS c FROM (
              SELECT s.id, COALESCE(SUM(p.points),0) AS pts
              FROM students s
-             JOIN enrollments en ON en.student_id = s.id AND en.course = $2
-             LEFT JOIN points_ledger p ON p.student_id = s.id AND to_char(p.entry_date, 'YYYY-MM') = $1
+             JOIN enrollments en ON en.student_id = s.id AND en.course = $2 AND en.status = 'active'
+             LEFT JOIN points_ledger p ON p.student_id = s.id
+               AND to_char(p.entry_date, 'YYYY-MM') = $1
+               AND (p.course = $2 OR p.course IS NULL)
              GROUP BY s.id
            ) t WHERE t.pts > $3`,
           [month, e.course, myPoints]
@@ -746,21 +794,82 @@ async function leaderboardData(guardianId) {
       }
     }
   }
-  const [y, m] = month.split('-').map(Number);
-  return {
-    monthLabel: `${MONTH_BN[m - 1]} ${toBn(y)}`,
-    academyTop: academy.rows,
-    perCourse,
-    ownRanks,
-  };
+  return { monthLabel: monthLabelOf(month), rows, ownIds, ownRanks };
 }
 
-app.get('/leaderboard', requireLogin, async (req, res, next) => {
+app.get('/points-board', requireLogin, async (req, res, next) => {
   try {
-    const data = await leaderboardData(req.guardian ? req.guardian.id : null);
+    const filter = ['1', '2', '3'].includes(req.query.filter) ? req.query.filter : 'all';
+    const data = await pointsBoardData(req.guardian ? req.guardian.id : null, filter);
     res.send(
-      viewsUser.leaderboardPage({
+      viewsUser.pointsBoardPage({
         data,
+        filter,
+        user: req.guardian,
+        isAdmin: !!(req.session && req.session.is_admin),
+        supportWhatsapp: await supportWhatsapp(),
+      })
+    );
+  } catch (err) {
+    next(err);
+  }
+});
+
+// Old address keeps working, the board has its project name now.
+app.get('/leaderboard', (req, res) => res.redirect(301, '/points-board'));
+
+// Guardian points page: full history and monthly breakdown for own child.
+app.get('/dashboard/points/:studentId', requireLogin, async (req, res, next) => {
+  try {
+    const student = await ownStudent(req, Number(req.params.studentId));
+    if (!student) return sendBrandedError(req, res, 403, 'অনুমতি নেই', 'এই শিক্ষার্থীর হিসাব দেখার অনুমতি আপনার নেই।');
+    const current = currentMonthKey();
+    let month = /^\d{4}-\d{2}$/.test(req.query.month || '') ? req.query.month : current;
+    if (month > current) month = current;
+    const entriesRes = await pool.query(
+      `SELECT * FROM points_ledger
+       WHERE student_id = $1 AND to_char(entry_date, 'YYYY-MM') = $2
+       ORDER BY entry_date DESC, id DESC`,
+      [student.id, month]
+    );
+    const entries = entriesRes.rows;
+    const breakdown = { total: 0, daily: 0, lost: 0, exam: 0, adab: 0 };
+    for (const e of entries) {
+      const pts = Number(e.points) || 0;
+      breakdown.total += pts;
+      if (e.kind === 'daily') breakdown.daily += pts;
+      else if (e.kind === 'test' || e.kind === 'exam') breakdown.exam += pts;
+      else if (e.kind === 'adab' || e.kind === 'bonus') breakdown.adab += pts;
+      breakdown.lost += Number(e.lost_points) || 0;
+    }
+    const totalRes = await pool.query(
+      'SELECT COALESCE(SUM(points),0) AS s FROM points_ledger WHERE student_id = $1',
+      [student.id]
+    );
+    const enr = await pool.query(
+      "SELECT course FROM enrollments WHERE student_id = $1 AND status = 'active' ORDER BY course LIMIT 1",
+      [student.id]
+    );
+    const course = enr.rows[0] ? enr.rows[0].course : null;
+    let rank = null;
+    if (course && month === current) {
+      const board = await pointsBoardData(null, String(course));
+      const mine = board.rows.find((r) => r.student_id === student.id);
+      rank = mine ? mine.rank : null;
+    }
+    res.send(
+      viewsUser.guardianPointsPage({
+        student,
+        data: {
+          entries,
+          breakdown,
+          total: Number(totalRes.rows[0].s),
+          monthLabel: monthLabelOf(month),
+          prevMonth: shiftMonth(month, -1),
+          nextMonth: month < current ? shiftMonth(month, 1) : null,
+          courseTitle: course && courseById(course) ? courseById(course).title : '',
+          rank,
+        },
         user: req.guardian,
         isAdmin: !!(req.session && req.session.is_admin),
         supportWhatsapp: await supportWhatsapp(),
@@ -937,13 +1046,52 @@ app.get('/admin/points', requireAdmin, async (req, res, next) => {
       );
       students.push({ ...s, active_courses: enr.rows.map((r) => r.course) });
     }
+    const recent = await pool.query(
+      `SELECT p.*, s.name AS student_name FROM points_ledger p
+       JOIN students s ON s.id = p.student_id
+       ORDER BY p.entry_date DESC, p.id DESC LIMIT 30`
+    );
     res.send(
-      viewsAdmin.pointsPage({ students, today: dhakaToday().ymd, msg: flash(req) })
+      viewsAdmin.pointsPage({
+        students,
+        today: dhakaToday().ymd,
+        msg: flash(req),
+        recentEntries: recent.rows,
+      })
     );
   } catch (err) {
     next(err);
   }
 });
+
+// One daily or absence entry per student, date and course. Returns false
+// when that day is already recorded, so a double save never doubles points.
+async function insertPointEntry({ studentId, date, points, reason, kind, course, classNo, maxPoints }) {
+  const max = maxPoints === null || maxPoints === undefined ? null : Number(maxPoints);
+  const lost = max === null ? 0 : Math.max(0, max - points);
+  if (kind === 'daily' || kind === 'absence') {
+    const dup = await pool.query(
+      `SELECT id FROM points_ledger
+       WHERE student_id = $1 AND entry_date = $2::date
+         AND COALESCE(course, 0) = COALESCE($3::int, 0)
+         AND kind IN ('daily', 'absence')`,
+      [studentId, date, course || null]
+    );
+    if (dup.rows.length) return false;
+  }
+  try {
+    await pool.query(
+      `INSERT INTO points_ledger
+         (student_id, entry_date, points, reason, kind, course, class_no, max_points, lost_points, source)
+       VALUES ($1, $2::date, $3, $4, $5, $6, $7, $8, $9, 'admin')`,
+      [studentId, date, points, reason, kind, course || null, classNo || null, max, lost]
+    );
+  } catch (e) {
+    if (e.code === '23505') return false; // database double-save guard
+    throw e;
+  }
+  return true;
+}
 
 app.post('/admin/points/award', requireAdmin, async (req, res, next) => {
   try {
@@ -954,10 +1102,22 @@ app.post('/admin/points/award', requireAdmin, async (req, res, next) => {
     if (kind === 'daily') points = Math.max(0, Math.min(10, points));
     if (kind === 'absence') points = 0;
     const reason = (req.body.reason || '').trim();
-    await pool.query(
-      'INSERT INTO points_ledger (student_id, entry_date, points, reason, kind) VALUES ($1, $2::date, $3, $4, $5)',
-      [studentId, date, points, reason, kind]
-    );
+    const course = Number(req.body.course) || null;
+    const classNo = Number(req.body.class_no) || null;
+    let maxPoints = req.body.max_points === '' || req.body.max_points === undefined
+      ? null
+      : Number(req.body.max_points);
+    if (maxPoints === null && (kind === 'daily' || kind === 'absence')) maxPoints = 10;
+    const saved = await insertPointEntry({
+      studentId, date, points, reason, kind, course, classNo, maxPoints,
+    });
+    if (!saved) {
+      return redirectMsg(
+        res, '/admin/points',
+        'ওই তারিখে এই শিক্ষার্থীর দৈনিক পয়েন্ট আগেই দেওয়া আছে, দ্বিতীয়বার যোগ হয়নি। ভুল থাকলে নিচের তালিকা থেকে সংশোধন করুন।',
+        false
+      );
+    }
     await db.notify(
       studentId,
       `আপনি ${toBn(points)} মধু পয়েন্ট পেয়েছেন।${reason ? ' শিক্ষকের মতামত : ' + reason : ''}`
@@ -972,10 +1132,13 @@ app.post('/admin/points/daily', requireAdmin, async (req, res, next) => {
   try {
     const course = Number(req.body.course);
     const date = req.body.entry_date || dhakaToday().ymd;
+    const classNo = Number(req.body.class_no) || null;
     const enrolled = await pool.query(
       "SELECT s.* FROM students s JOIN enrollments e ON e.student_id = s.id WHERE e.course = $1 AND e.status = 'active'",
       [course]
     );
+    const skipped = [];
+    let savedCount = 0;
     for (const s of enrolled.rows) {
       const absent = req.body[`absent_${s.id}`] === '1';
       let points = Number(req.body[`points_${s.id}`]) || 0;
@@ -984,10 +1147,21 @@ app.post('/admin/points/daily', requireAdmin, async (req, res, next) => {
       const reason = absent
         ? 'অনুপস্থিত'
         : feedback || 'দৈনিক পড়া (আগের দিনের পড়া ও আজকের পড়া)';
-      await pool.query(
-        'INSERT INTO points_ledger (student_id, entry_date, points, reason, kind) VALUES ($1, $2::date, $3, $4, $5)',
-        [s.id, date, points, reason, absent ? 'absence' : 'daily']
-      );
+      const saved = await insertPointEntry({
+        studentId: s.id,
+        date,
+        points,
+        reason,
+        kind: absent ? 'absence' : 'daily',
+        course,
+        classNo,
+        maxPoints: 10,
+      });
+      if (!saved) {
+        skipped.push(s.name);
+        continue;
+      }
+      savedCount += 1;
       await db.notify(
         s.id,
         absent
@@ -995,7 +1169,64 @@ app.post('/admin/points/daily', requireAdmin, async (req, res, next) => {
           : `আজ আপনি ${toBn(points)} মধু পয়েন্ট পেয়েছেন।${feedback ? ' শিক্ষকের মতামত : ' + feedback : ''}`
       );
     }
+    if (skipped.length) {
+      return redirectMsg(
+        res, '/admin/points',
+        `${toBn(savedCount)} জনের পয়েন্ট সংরক্ষণ হয়েছে। ${skipped.join(', ')} এর ওই তারিখের পয়েন্ট আগেই ছিল, দ্বিতীয়বার যোগ হয়নি।`,
+        savedCount > 0
+      );
+    }
     redirectMsg(res, '/admin/points', 'দৈনিক পয়েন্ট সংরক্ষণ করা হয়েছে।', true);
+  } catch (err) {
+    next(err);
+  }
+});
+
+// Correction path: fix points or reason, keep the correction note, tell
+// the guardian. Lost points are recalculated from the stored maximum.
+app.post('/admin/points/:id/correct', requireAdmin, async (req, res, next) => {
+  try {
+    const id = Number(req.params.id);
+    const found = await pool.query('SELECT * FROM points_ledger WHERE id = $1', [id]);
+    const entry = found.rows[0];
+    if (!entry) return redirectMsg(res, '/admin/points', 'এই হিসাবটি পাওয়া যায়নি।', false);
+    let points = Number(req.body.points);
+    if (Number.isNaN(points)) points = entry.points;
+    if (entry.kind === 'daily') points = Math.max(0, Math.min(10, points));
+    if (entry.kind === 'absence') points = 0;
+    const reason = (req.body.reason || '').trim() || entry.reason;
+    const note = (req.body.corrected_note || '').trim();
+    if (!note) return redirectMsg(res, '/admin/points', 'সংশোধনের কারণ লিখুন।', false);
+    const lost =
+      entry.max_points === null || entry.max_points === undefined
+        ? 0
+        : Math.max(0, Number(entry.max_points) - points);
+    await pool.query(
+      'UPDATE points_ledger SET points = $1, reason = $2, lost_points = $3, corrected_note = $4 WHERE id = $5',
+      [points, reason, lost, note, id]
+    );
+    await db.notify(
+      entry.student_id,
+      `আপনার মধু পয়েন্টের একটি হিসাব সংশোধন করা হয়েছে। এখন ওই ক্লাসের পয়েন্ট ${toBn(points)}।`
+    );
+    redirectMsg(res, '/admin/points', 'পয়েন্ট সংশোধন করা হয়েছে।', true);
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post('/admin/points/:id/delete', requireAdmin, async (req, res, next) => {
+  try {
+    const id = Number(req.params.id);
+    const found = await pool.query('SELECT * FROM points_ledger WHERE id = $1', [id]);
+    const entry = found.rows[0];
+    if (!entry) return redirectMsg(res, '/admin/points', 'এই হিসাবটি পাওয়া যায়নি।', false);
+    await pool.query('DELETE FROM points_ledger WHERE id = $1', [id]);
+    await db.notify(
+      entry.student_id,
+      'আপনার মধু পয়েন্টের একটি ভুল হিসাব মুছে ফেলা হয়েছে।'
+    );
+    redirectMsg(res, '/admin/points', 'পয়েন্টের হিসাব মুছে ফেলা হয়েছে।', true);
   } catch (err) {
     next(err);
   }
