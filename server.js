@@ -320,6 +320,21 @@ async function childDashboardData(student) {
     "SELECT COALESCE(SUM(points),0) AS s FROM points_ledger WHERE student_id = $1 AND to_char(entry_date, 'YYYY-MM') = $2",
     [sid, month]
   );
+  // This month at a glance for the guardian dashboard summary card:
+  // attendance from daily/absence entries, points split by kind.
+  const monthAgg = await pool.query(
+    `SELECT
+       COUNT(*) FILTER (WHERE kind IN ('daily', 'absence')) AS class_days,
+       COUNT(*) FILTER (WHERE kind = 'daily') AS present_days,
+       COALESCE(SUM(points) FILTER (WHERE kind = 'daily'), 0) AS daily_points,
+       COALESCE(SUM(points) FILTER (WHERE kind IN ('test', 'exam')), 0) AS exam_points,
+       COALESCE(SUM(points) FILTER (WHERE kind IN ('adab', 'bonus')), 0) AS adab_points,
+       COALESCE(SUM(lost_points), 0) AS lost_points
+     FROM points_ledger
+     WHERE student_id = $1 AND to_char(entry_date, 'YYYY-MM') = $2`,
+    [sid, month]
+  );
+  const agg = monthAgg.rows[0] || {};
   const recent = await pool.query(
     'SELECT * FROM points_ledger WHERE student_id = $1 ORDER BY entry_date DESC, id DESC LIMIT 5',
     [sid]
@@ -365,6 +380,15 @@ async function childDashboardData(student) {
     student,
     pointsTotal: Number(total.rows[0].s),
     pointsMonth: Number(monthSum.rows[0].s),
+    monthSummary: {
+      label: monthLabelOf(month),
+      classDays: Number(agg.class_days) || 0,
+      presentDays: Number(agg.present_days) || 0,
+      dailyPoints: Number(agg.daily_points) || 0,
+      examPoints: Number(agg.exam_points) || 0,
+      adabPoints: Number(agg.adab_points) || 0,
+      lostPoints: Number(agg.lost_points) || 0,
+    },
     recentPoints: recent.rows,
     notifications: notifs.rows,
     notes: notes.rows,
